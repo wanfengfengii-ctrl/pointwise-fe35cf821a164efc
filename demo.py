@@ -1,4 +1,5 @@
 import json
+import struct
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from email.message import Message
@@ -40,6 +41,13 @@ class ReviewPage:
     lanes: dict[str, LaneView] = field(default_factory=dict)
     close_action: str | None = None
     close_fields: dict[str, str] = field(default_factory=dict)
+    stop: dict | None = None
+    stop_action: str | None = None
+    stop_fields: dict[str, str] = field(default_factory=dict)
+
+
+def _int_or_none(value: str | None) -> int | None:
+    return None if value is None else int(value)
 
 
 class SheetParser(HTMLParser):
@@ -49,6 +57,7 @@ class SheetParser(HTMLParser):
         self.lane = None
         self.in_time = False
         self.in_close = False
+        self.in_stop = False
 
     def handle_starttag(self, tag, attrs):
         attrs = dict(attrs)
@@ -62,11 +71,22 @@ class SheetParser(HTMLParser):
             self.lane.player = attrs.get('src')
         elif tag == 'time' and self.lane is not None:
             self.in_time = True
+        elif tag == 'section' and 'data-stop' in attrs:
+            self.page.stop = {'revision': attrs.get('data-stop-revision'),
+                              'status': attrs.get('data-stop-status'),
+                              'start': _int_or_none(attrs.get('data-stop-start')),
+                              'end': _int_or_none(attrs.get('data-stop-end'))}
         elif tag == 'form' and attrs.get('method', '').lower() == 'post':
-            self.in_close = True
-            self.page.close_action = attrs.get('action')
+            if attrs.get('action') == '/review/stop':
+                self.in_stop = True
+                self.page.stop_action = attrs.get('action')
+            else:
+                self.in_close = True
+                self.page.close_action = attrs.get('action')
         elif tag == 'input' and self.in_close and attrs.get('type') == 'hidden':
             self.page.close_fields[attrs['name']] = attrs['value']
+        elif tag == 'input' and self.in_stop and attrs.get('type') == 'hidden':
+            self.page.stop_fields[attrs['name']] = attrs['value']
 
     def handle_endtag(self, tag):
         if tag == 'article':
@@ -75,6 +95,7 @@ class SheetParser(HTMLParser):
             self.in_time = False
         elif tag == 'form':
             self.in_close = False
+            self.in_stop = False
 
     def handle_data(self, data):
         if self.in_time and self.lane is not None:
@@ -118,11 +139,24 @@ class RoomClient:
             raise RuntimeError('页面缺少对听单号或甲乙栏位')
         return parser.page
 
-    def open_review(self, item: str) -> ReviewPage:
-        response = self.request('/review?' + urlencode({'item': item}))
+    def open_review(self, item: str, *, stoppable: bool = False) -> ReviewPage:
+        query = {'item': item}
+        if stoppable:
+            query['stop'] = '1'
+        response = self.request('/review?' + urlencode(query))
         if response.status != 303 or not response.headers.get('Location'):
             raise RuntimeError(f'开单失败，HTTP {response.status}')
         return self.page(response.headers['Location'])
+
+    def apply_stop(self, page: ReviewPage, start: int, end: int) -> ReviewPage:
+        if page.stop_action is None or not page.stop_fields:
+            raise RuntimeError('原页没有止放表单')
+        fields = {**page.stop_fields, 'start': str(start), 'end': str(end)}
+        response = self.request(page.stop_action, method='POST', fields=fields)
+        return self.page(page.location, response)
+
+    def stop_query(self, review_id: int) -> HttpResult:
+        return self.request('/review/stop?' + urlencode({'review': review_id}))
 
     def finish(self, page: ReviewPage) -> ReviewPage:
         if page.close_action is None or not page.close_fields:
@@ -172,6 +206,18 @@ def main() -> int:
                 refused = room.request(old_b.player, range_value='bytes=44-47')
                 retired = retire_take(db, old_b.take_id)
 
+                stop_page = room.open_review(DEMO_ITEM, stoppable=True)
+                if stop_page.stop != {'revision': 'B2', 'status': 'ready', 'start': None, 'end': None}:
+                    raise RuntimeError(f'可止放单未显示未申请状态：{stop_page.stop!r}')
+                applied_page = room.apply_stop(stop_page, 100, 200)
+                if applied_page.stop != {'revision': 'B2', 'status': 'stopped', 'start': 100, 'end': 200}:
+                    raise RuntimeError(f'止放受理后页面现况异常：{applied_page.stop!r}')
+                stop_json = json.loads(room.stop_query(stop_page.id).body.decode('utf-8'))
+                stopped_player = applied_page.lanes['B'].player
+                muted = room.request(stopped_player, range_value='bytes=244-251')
+                kept = room.request(stopped_player, range_value='bytes=44-47')
+                old_address = room.request(f'/media/{stop_page.id}/B', range_value='bytes=244-251')
+
     expected = {
         'old': {'status': 206, 'body_hex': '01000200', 'content_range': 'bytes 44-47/8044'},
         'new': {'status': 206, 'body_hex': '11001200', 'content_range': 'bytes 44-47/12044'},
@@ -196,6 +242,38 @@ def main() -> int:
         'oracle': '两个样例各用 44 字节头和每帧 2 字节。头后首两帧分别是小端整数 1、2 与 17、18。',
     }
     print('POINTWISE_SCENARIO ' + json.dumps(evidence, ensure_ascii=False, sort_keys=True))
+
+    stop_expected_json = {'review': stop_page.id, 'revision': 'B2', 'start': 100, 'end': 200,
+                          'status': 'stopped', 'player': f'/media/{stop_page.id}/B/stopped'}
+    stop_expected = {
+        'json': stop_expected_json,
+        'muted': {'status': 206, 'content_range': 'bytes 244-251/12044',
+                  'samples': [0, 0, 0, 0], 'body_hex': '00' * 8},
+        'kept': {'status': 206, 'content_range': 'bytes 44-47/12044',
+                 'samples': [17, 18], 'body_hex': '11001200'},
+        'old_address_status': 410,
+    }
+    stop_actual = {
+        'json': stop_json,
+        'muted': {'status': muted.status, 'content_range': muted.headers.get('Content-Range'),
+                  'samples': list(struct.unpack('<4h', muted.body)), 'body_hex': muted.body.hex()},
+        'kept': {'status': kept.status, 'content_range': kept.headers.get('Content-Range'),
+                 'samples': list(struct.unpack('<2h', kept.body)), 'body_hex': kept.body.hex()},
+        'old_address_status': old_address.status,
+    }
+    if stop_actual != stop_expected:
+        raise RuntimeError(f'止放样例结果异常。预期 {stop_expected!r}，实得 {stop_actual!r}')
+    stop_evidence = {
+        'case_id': 'v6.stop_order_form',
+        'input': {'item': DEMO_ITEM, 'stop': '1', 'start': 100, 'end': 200,
+                  'muted_range': 'bytes=244-251', 'kept_range': 'bytes=44-47'},
+        'expected': stop_expected, 'actual': stop_actual,
+        'code_paths': ['review/web.py', 'review/stop.py', 'review/forms.py', 'review/page.py',
+                       'media/resolve.py', 'media/read.py', 'media/stopplay.py'],
+        'oracle': '乙稿单声道 16 位，数据自第 44 字节起，每帧 2 字节。[100,200) 帧对应字节 '
+                  '244-443。受理后原乙地址新取段返回 410，止放地址该区间归零、其余字节照旧。',
+    }
+    print('POINTWISE_SCENARIO ' + json.dumps(stop_evidence, ensure_ascii=False, sort_keys=True))
     return 0
 
 

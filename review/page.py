@@ -3,6 +3,7 @@ from html import escape
 from urllib.parse import urlencode
 
 from review.session import ReviewSession, SessionSelection
+from review.stop import StopView
 from takes.catalog import get_take
 
 
@@ -34,7 +35,9 @@ def render_index(items: tuple[str, ...]) -> str:
     links = []
     for item in items:
         url = '/review?' + urlencode({'item': item})
-        links.append(f'<li><a href="{escape(url)}">{escape(item)}</a></li>')
+        stop_url = '/review?' + urlencode({'item': item, 'stop': '1'})
+        links.append(f'<li><a href="{escape(url)}">{escape(item)}</a> '
+                     f'<a href="{escape(stop_url)}">可止放开单</a></li>')
     if links:
         listing = '<ul>' + ''.join(links) + '</ul>'
     else:
@@ -42,7 +45,8 @@ def render_index(items: tuple[str, ...]) -> str:
     return _document('桥西社区口述史对听室', '<h1>桥西社区口述史对听室</h1>' + listing)
 
 
-def _render_lane(db: sqlite3.Connection, review: ReviewSession, selection: SessionSelection) -> str:
+def _render_lane(db: sqlite3.Connection, review: ReviewSession, selection: SessionSelection,
+                 stop: StopView | None = None) -> str:
     take = get_take(db, selection.take_id)
     if take is None:
         raise RuntimeError('对听单的来源记录丢失')
@@ -52,7 +56,10 @@ def _render_lane(db: sqlite3.Connection, review: ReviewSession, selection: Sessi
     seconds = take.measure.display_seconds()
     player = ''
     if not review.closed:
-        player = f'<audio controls preload="none" aria-label="{name} {mark}" src="/media/{review.id}/{lane}"></audio>'
+        src = f'/media/{review.id}/{lane}'
+        if lane == 'B' and stop is not None and stop.player is not None:
+            src = stop.player
+        player = f'<audio controls preload="none" aria-label="{name} {mark}" src="{src}"></audio>'
     return f'''<article data-lane="{lane}" data-revision="{mark}" data-take="{take.id}">
 <h2>{name} · {mark}</h2>
 <dl><dt>来源</dt><dd>{escape(take.source)}</dd>
@@ -60,11 +67,34 @@ def _render_lane(db: sqlite3.Connection, review: ReviewSession, selection: Sessi
 {player}</article>'''
 
 
-def render_review(db: sqlite3.Connection, review: ReviewSession) -> str:
+def _render_stop(review: ReviewSession, stop: StopView) -> str:
+    status_text = {'ready': '未申请', 'pending': '待核', 'stopped': '已止放'}[stop.status]
+    if stop.start is None:
+        interval_text = '尚未申请'
+        interval_attrs = ''
+    else:
+        interval_text = f'第 {stop.start} 帧至第 {stop.end} 帧（零基半开）'
+        interval_attrs = f' data-stop-start="{stop.start}" data-stop-end="{stop.end}"'
+    form = ''
+    if not review.closed:
+        form = f'''<form method="post" action="/review/stop">
+<input type="hidden" name="review" value="{review.id}">
+<label>起帧 <input type="text" name="start" inputmode="numeric" autocomplete="off"></label>
+<label>止帧 <input type="text" name="end" inputmode="numeric" autocomplete="off"></label>
+<button type="submit">申请止放</button></form>'''
+    return f'''<section data-stop="B" data-stop-revision="{escape(stop.revision)}" \
+data-stop-status="{stop.status}"{interval_attrs}>
+<h2>乙稿止放 · {escape(stop.revision)}</h2>
+<p>原乙修订 {escape(stop.revision)} · 区间 {escape(interval_text)} · {status_text}</p>
+{form}</section>'''
+
+
+def render_review(db: sqlite3.Connection, review: ReviewSession, stop: StopView | None = None) -> str:
     state = 'closed' if review.closed else 'open'
     status = '已结束' if review.closed else '进行中'
     title = f'{review.item} · 对听单 {review.id}'
-    lanes = ''.join(_render_lane(db, review, selection) for selection in review.selections)
+    lanes = ''.join(_render_lane(db, review, selection, stop) for selection in review.selections)
+    stop_section = _render_stop(review, stop) if stop is not None else ''
     form = ''
     if not review.closed:
         form = f'''<form method="post" action="/review/close">
@@ -72,7 +102,7 @@ def render_review(db: sqlite3.Connection, review: ReviewSession) -> str:
 <button type="submit">结束对听</button></form>'''
     return _document(title, f'''<main data-review="{review.id}" data-state="{state}">
 <header><a href="/">返回条目</a><h1>{escape(title)}</h1><p>{status}</p></header>
-<div class="grid">{lanes}</div>{form}</main>''')
+<div class="grid">{lanes}</div>{stop_section}{form}</main>''')
 
 
 def render_review_unavailable(message: str) -> str:

@@ -1,4 +1,5 @@
 from collections.abc import Callable, Iterable
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler
@@ -29,7 +30,8 @@ def prepare_response(span: ByteSpan) -> MediaResponse:
 
 
 def write_response(handler: BaseHTTPRequestHandler, response: MediaResponse, chunks: Iterable[bytes],
-                   *, before_body: Callable[[], None] | None = None) -> int:
+                   *, before_body: Callable[[], None] | None = None,
+                   guard: Callable[[bytes, int], AbstractContextManager] | None = None) -> int:
     handler.send_response(response.status)
     for name, value in response.headers:
         handler.send_header(name, value)
@@ -41,8 +43,11 @@ def write_response(handler: BaseHTTPRequestHandler, response: MediaResponse, chu
     for chunk in chunks:
         if written + len(chunk) > response.span.length:
             raise OSError('录音资产超过已承诺的响应长度')
-        if handler.wfile.write(chunk) != len(chunk):
-            raise OSError('录音正文未能完整写出')
+        offset = response.span.first + written
+        context = guard(chunk, offset) if guard is not None else nullcontext(chunk)
+        with context as prepared:
+            if handler.wfile.write(prepared) != len(prepared):
+                raise OSError('录音正文未能完整写出')
         written += len(chunk)
     if written != response.span.length:
         raise OSError('录音资产短于已承诺的响应长度')

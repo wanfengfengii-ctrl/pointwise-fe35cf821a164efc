@@ -36,19 +36,23 @@ class ReviewSession:
         raise ReviewUnavailable('对听单没有这个栏位')
 
 
+def insert_review(db: sqlite3.Connection, item: str) -> ReviewSession:
+    """在开单事务内按当前配对冻结甲乙两稿。"""
+    pair = get_current_layout(db, item)
+    if pair.a is None or pair.b is None:
+        raise ReviewUnavailable('条目尚未备齐甲乙两稿，无法开单', status=409)
+    review_id = db.execute('INSERT INTO reviews(item) VALUES (?)', (item,)).lastrowid
+    selections = (SessionSelection('A', pair.a), SessionSelection('B', pair.b))
+    db.executemany(
+        'INSERT INTO review_selections(review_id, item, lane, revision_id) VALUES (?, ?, ?, ?)',
+        [(review_id, item, selection.lane, selection.revision.id) for selection in selections],
+    )
+    return ReviewSession(review_id, item, False, selections)
+
+
 def open_review(db: sqlite3.Connection, item: str) -> ReviewSession:
     with write_transaction(db):
-        pair = get_current_layout(db, item)
-        if pair.a is None or pair.b is None:
-            raise ReviewUnavailable('条目尚未备齐甲乙两稿，无法开单', status=409)
-        review_id = db.execute('INSERT INTO reviews(item) VALUES (?)', (item,)).lastrowid
-        selections = (SessionSelection('A', pair.a), SessionSelection('B', pair.b))
-        db.executemany(
-            'INSERT INTO review_selections(review_id, item, lane, revision_id) VALUES (?, ?, ?, ?)',
-            [(review_id, item, selection.lane, selection.revision.id) for selection in selections],
-        )
-        session = ReviewSession(review_id, item, False, selections)
-    return session
+        return insert_review(db, item)
 
 
 def get_review(db: sqlite3.Connection, review_id: int) -> ReviewSession:

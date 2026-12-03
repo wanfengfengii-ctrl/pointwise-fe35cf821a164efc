@@ -1,4 +1,6 @@
 import argparse
+import json
+import sqlite3
 from collections.abc import Callable
 from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -11,13 +13,27 @@ from media.delivery import Delivery
 from media.ranges import InvalidRange
 from media.read import serve_read
 from media.resolve import MediaUnavailable
+from media.stopplay import StopRegistry
 from review.close import close_review
-from review.forms import InvalidReviewForm, parse_review_id, read_close_form, read_open_request
+from review.forms import (InvalidReviewForm, parse_review_id, read_close_form, read_open_request,
+                          read_stop_form, read_stop_query)
 from review.page import render_index, render_review, render_review_unavailable
 from review.session import ReviewUnavailable, get_review, open_review
+from review.stop import (applied_stop_intervals, apply_stop, open_stop_review,
+                         stop_view, stop_view_if_stoppable)
 
 
 def make_handler(workspace: str | Path, *, before_body: Callable[[Delivery], None] | None = None):
+    registry = StopRegistry()
+    with closing(open_workspace(workspace)) as db:
+        try:
+            with read_transaction(db):
+                applied = applied_stop_intervals(db)
+        except sqlite3.OperationalError:
+            applied = []  # 工作区尚未初始化时没有止放表
+    for review_id, first, last in applied:
+        registry.set_interval(review_id, first, last)
+
     class StudioHandler(BaseHTTPRequestHandler):
         protocol_version = 'HTTP/1.0'
 
@@ -34,6 +50,16 @@ def make_handler(workspace: str | Path, *, before_body: Callable[[Delivery], Non
             if payload:
                 self.wfile.write(payload)
 
+        def _send_json(self, status: int, payload: dict) -> None:
+            body = json.dumps(payload, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+            self.send_response(status)
+            self.send_header('Content-Type', 'application/json; charset=utf-8')
+            self.send_header('Content-Length', str(len(body)))
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('Connection', 'close')
+            self.end_headers()
+            self.wfile.write(body)
+
         def _error(self, status: int, message: str, extra: tuple[tuple[str, str], ...] = ()) -> None:
             self._send(status, render_review_unavailable(message), extra)
 
@@ -49,17 +75,30 @@ def make_handler(workspace: str | Path, *, before_body: Callable[[Delivery], Non
         def _review(self, db, query: str) -> None:
             request = read_open_request(query)
             if request.item is not None:
-                review = open_review(db, request.item)
+                if request.stoppable:
+                    review = open_stop_review(db, request.item)
+                else:
+                    review = open_review(db, request.item)
                 location = '/review?' + urlencode({'review': review.id})
                 self._send(303, extra=(('Location', location),))
                 return
             with read_transaction(db):
-                page = render_review(db, get_review(db, request.review_id))
+                review = get_review(db, request.review_id)
+                page = render_review(db, review, stop_view_if_stoppable(db, registry, review.id))
             self._send(200, page)
+
+        def _stop_query(self, db, query: str) -> None:
+            view = stop_view(db, registry, read_stop_query(query))
+            self._send_json(200, view.as_json())
 
         def _media(self, db, path: str) -> None:
             parts = path.split('/')
-            if len(parts) != 4:
+            stopped = False
+            if len(parts) == 4:
+                lane = parts[3]
+            elif len(parts) == 5 and parts[3] == 'B' and parts[4] == 'stopped':
+                lane, stopped = 'B', True
+            else:
                 raise MediaUnavailable('没有该播放地址', 404)
             try:
                 review_id = parse_review_id(parts[2])
@@ -67,7 +106,8 @@ def make_handler(workspace: str | Path, *, before_body: Callable[[Delivery], Non
                 raise MediaUnavailable('未找到该对听单', 404) from error
             values = self.headers.get_all('Range', [])
             range_header = ','.join(values) if values else None
-            serve_read(db, self, review_id, parts[3], range_header, before_body=before_body)
+            serve_read(db, self, review_id, lane, range_header,
+                       before_body=before_body, stopped=stopped, registry=registry)
 
         def _get(self) -> None:
             target = self._route()
@@ -76,31 +116,44 @@ def make_handler(workspace: str | Path, *, before_body: Callable[[Delivery], Non
                     self._send(200, render_index(list_items(db)))
                 elif target.path == '/review':
                     self._review(db, target.query)
+                elif target.path == '/review/stop':
+                    self._stop_query(db, target.query)
                 elif target.path.startswith('/media/') and not target.query:
                     self._media(db, target.path)
                 else:
                     self._error(404, '没有该工作区地址')
 
-        def _post(self) -> None:
-            target = self._route()
-            if target.path != '/review/close' or target.query:
-                self._error(404, '没有该工作区地址')
-                return
+        def _read_form(self) -> bytes:
             if self.headers.get_content_type() != 'application/x-www-form-urlencoded':
-                raise InvalidReviewForm('需要网页的结束表单')
+                raise InvalidReviewForm('需要网页的表单')
             length = self.headers.get('Content-Length', '')
             if not length.isascii() or not length.isdecimal() or len(length) > 4:
-                raise InvalidReviewForm('结束表单长度无效')
+                raise InvalidReviewForm('表单长度无效')
             size = int(length)
             if size > 1024:
-                raise InvalidReviewForm('结束表单长度无效')
+                raise InvalidReviewForm('表单长度无效')
             body = self.rfile.read(size)
             if len(body) != size:
-                raise InvalidReviewForm('结束表单不完整')
-            review_id = read_close_form(body)
+                raise InvalidReviewForm('表单不完整')
+            return body
+
+        def _post(self) -> None:
+            target = self._route()
+            if target.path not in ('/review/close', '/review/stop') or target.query:
+                self._error(404, '没有该工作区地址')
+                return
+            form = self._read_form()
             with closing(open_workspace(workspace)) as db:
-                result = close_review(db, review_id)
-                page = render_review(db, result.review)
+                if target.path == '/review/close':
+                    review_id = read_close_form(form)
+                    result = close_review(db, review_id)
+                    page = render_review(db, result.review,
+                                         stop_view_if_stoppable(db, registry, review_id))
+                else:
+                    request = read_stop_form(form)
+                    view = apply_stop(db, registry, request.review_id, request.start, request.end)
+                    with read_transaction(db):
+                        page = render_review(db, get_review(db, request.review_id), view)
             self._send(200, page)
 
         def _dispatch(self, handle) -> None:

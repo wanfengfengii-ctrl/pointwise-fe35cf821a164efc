@@ -62,6 +62,15 @@ CREATE TABLE IF NOT EXISTS deliveries (
     FOREIGN KEY (review_id, lane) REFERENCES review_selections(review_id, lane)
 );
 CREATE INDEX IF NOT EXISTS active_deliveries ON deliveries(take_id) WHERE state = 'accepted';
+CREATE TABLE IF NOT EXISTS stop_orders (
+    review_id INTEGER PRIMARY KEY REFERENCES reviews(id),
+    data_offset INTEGER NOT NULL CHECK (data_offset >= 0),
+    frames INTEGER NOT NULL CHECK (frames > 0),
+    start_frame INTEGER,
+    end_frame INTEGER,
+    CHECK ((start_frame IS NULL) = (end_frame IS NULL)),
+    CHECK (start_frame IS NULL OR start_frame < end_frame)
+);
 CREATE TABLE IF NOT EXISTS dispositions (
     take_id INTEGER PRIMARY KEY REFERENCES takes(id),
     state TEXT NOT NULL CHECK (state IN ('pending', 'reclaimed'))
