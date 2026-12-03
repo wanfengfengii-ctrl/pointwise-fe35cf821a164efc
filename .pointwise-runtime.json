@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "kind": "web",
+  "setup": [["python3", "-B", "-m", "edition.workbench", "--db", "studio.sqlite", "init-demo"]],
+  "start": ["sh", "-c", "test \"$1\" = 127.0.0.1 && exec python3 -B -m review.web --db studio.sqlite --host \"$1\" --port \"$2\"", "review-room", "${POINTWISE_HOST}", "${POINTWISE_PORT}"],
+  "readiness_path": "/",
+  "verify": ["python3", "-B", "check_project.py"],
+  "demo": ["python3", "-B", "demo.py"]
+}
